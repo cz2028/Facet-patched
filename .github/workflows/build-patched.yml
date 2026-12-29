@@ -1,0 +1,125 @@
+name: Build Patched IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch upstream v0.4.0 source
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/facet.tar.gz" https://codeload.github.com/huami1314/Facet/tar.gz/refs/tags/v0.4.0
+          mkdir -p "$RUNNER_TEMP/src"
+          tar -xzf "$RUNNER_TEMP/facet.tar.gz" -C "$RUNNER_TEMP/src" --strip-components=1
+          echo "SRC=$RUNNER_TEMP/src" >> "$GITHUB_ENV"
+          ls "$RUNNER_TEMP/src" | head -30
+
+      - name: Apply 39-bit classic-VA pointer fix
+        working-directory: ${{ env.SRC }}
+        run: |
+          python3 - <<'PY'
+          import io
+          p = "Sources/Core/FacetKRWFile.m"
+          s = io.open(p, encoding="utf-8").read()
+          old1 = "\n".join([
+              "static uint64_t FacetPointerForAccess(uint64_t raw) {",
+              "    uint64_t canonical = FacetCanonicalize(raw);",
+              "    uint64_t simple = (canonical & ~kTagMask) | (raw & kTagMask);",
+          ])
+          new1 = "\n".join([
+              "static uint64_t FacetPointerForAccess(uint64_t raw) {",
+              "    uint64_t canonical = FacetCanonicalize(raw);",
+              "    // 39-bit (classic VA) kernels have no MTE tag: bits 63:39 are the sign",
+              "    // extension. Re-attaching raw's bits 59:56 (part of the PAC signature on",
+              "    // these targets) turns e.g. 0xf6ff... into address 0xf6ffffdf836ea600,",
+              "    // which is not a valid 39-bit kernel address; the socket read then fails",
+              "    // with EFAULT. Only 42-bit kernels carry a real MTE tag in those bits.",
+              "    if (FacetUsesClassicVA()) return canonical;",
+              "    uint64_t simple = (canonical & ~kTagMask) | (raw & kTagMask);",
+          ])
+          assert old1 in s, "FacetPointerForAccess hunk not found"
+          s = s.replace(old1, new1, 1)
+          old2 = "\n".join([
+              "    if (!FacetSandboxReadPointer(array + (uint64_t)fd * 8, &fileproc) ||",
+              "        !FacetIsHeapPointer(fileproc)) {",
+              "        FacetSetError(@\"fd %d has no live fileproc\", fd);",
+          ])
+          new2 = "\n".join([
+              "    uint64_t slotRaw = 0;",
+              "    if (!FacetRead64Raw(array + (uint64_t)fd * 8, &slotRaw)) {",
+              "        // Keep the real kernel read failure instead of reporting an empty slot.",
+              "        return NO;",
+              "    }",
+              "    fileproc = FacetSandboxDecodePointer(slotRaw);",
+              "    if (!fileproc || !FacetIsHeapPointer(fileproc)) {",
+              "        FacetSetError(@\"fd %d has no live fileproc\", fd);",
+          ])
+          assert old2 in s, "FacetResolveFileglob hunk not found"
+          s = s.replace(old2, new2, 1)
+          io.open(p, "w", encoding="utf-8", newline="\n").write(s)
+          print("patched", p)
+          PY
+
+      - name: Print Xcode version
+        run: xcodebuild -version
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Build IPA
+        id: build
+        working-directory: ${{ env.SRC }}
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist 2>/dev/null || echo "")
+          if [[ -z "$VERSION" || "$VERSION" == *'$('* ]]; then
+            VERSION=$(grep -m1 'MARKETING_VERSION:' project.yml | awk '{print $2}' | tr -d '"')
+          fi
+          VERSION="${VERSION:-0.1.0}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          xcodebuild -project Facet.xcodeproj -scheme Facet \
+            -configuration Release -sdk iphoneos ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/build" build
+
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$RUNNER_TEMP/build/Facet.app" "$RUNNER_TEMP/ipa/Payload/"
+          IPA_PATH="$RUNNER_TEMP/Facet_${VERSION}_patched.ipa"
+          (cd "$RUNNER_TEMP/ipa" && zip -qr "$IPA_PATH" Payload)
+          echo "ipa=$IPA_PATH" >> "$GITHUB_OUTPUT"
+
+          mkdir -p "$RUNNER_TEMP/tipa/Payload"
+          cp -R "$RUNNER_TEMP/build/Facet.app" "$RUNNER_TEMP/tipa/Payload/"
+          ldid -SFacet.tipa.entitlements "$RUNNER_TEMP/tipa/Payload/Facet.app/Facet"
+          if ! ldid -e "$RUNNER_TEMP/tipa/Payload/Facet.app/Facet" | grep -q 'no-sandbox'; then
+            echo "tipa missing no-sandbox entitlement" >&2; exit 1
+          fi
+          TIPA_PATH="$RUNNER_TEMP/Facet_${VERSION}_patched.tipa"
+          (cd "$RUNNER_TEMP/tipa" && zip -qr "$TIPA_PATH" Payload)
+          echo "tipa=$TIPA_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release with patched IPA
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          IPA: ${{ steps.build.outputs.ipa }}
+          TIPA: ${{ steps.build.outputs.tipa }}
+          VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          tag="patched-v${VERSION}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$IPA" "$TIPA" --clobber
+          else
+            gh release create "$tag" "$IPA" "$TIPA" --title "Facet ${VERSION} patched (39-bit pointer fix)" --notes "Facet v0.4.0 source + 39-bit classic-VA pointer fix in Sources/Core/FacetKRWFile.m. Unsigned IPA and TrollStore tipa built by GitHub Actions."
+          fi
