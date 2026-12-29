@@ -1,0 +1,11 @@
+name: Probe Push
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  probe:
+    runs-on: [macos-26]
+    steps:
+      - run: uname -a; sw_vers; xcodebuild -version; ls /Applications | grep -i xcode
